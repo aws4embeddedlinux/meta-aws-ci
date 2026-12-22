@@ -19,6 +19,85 @@ EXCLUDE: List[str] = []  # TODO: Allow this to be passed as an argument.
 
 BRANCH_FILE = "branches.txt"
 
+# Layer directories that may contain new files from an upgrade. Only the ones
+# that exist are passed to "git add": a missing pathspec makes git stage
+# nothing at all (meta-aws renamed dynamic-layers/ to dynamic-recipes/ for OE
+# master). "recipes-*" is expanded with glob for the same reason.
+LAYER_DIRS = [
+    "classes",
+    "conf",
+    "dynamic-layers",
+    "dynamic-recipes",
+    "images",
+    ".github",
+]
+
+
+def _layer_pathspecs(layer_path: Path) -> List[str]:
+    """Return the layer directories (relative to layer_path) that exist."""
+    root = Path(layer_path)
+    dirs = sorted(p.name for p in root.glob("recipes-*") if p.is_dir())
+    dirs += [d for d in LAYER_DIRS if (root / d).is_dir()]
+    return dirs
+
+
+def _recipe_changes(layer_path: Path, base: str) -> Dict[str, List[str]]:
+    """
+    Return the .bb files added and deleted by HEAD relative to base.
+
+    Renames are counted as an add plus a delete.
+    """
+    out, _, ret = run(
+        f"git -C {layer_path} diff --no-renames --name-status {base} HEAD -- '*.bb'"
+    )
+    changes: Dict[str, List[str]] = {"added": [], "deleted": []}
+    if ret != 0:
+        return changes
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2:
+            continue
+        status, path = parts
+        if status == "A":
+            changes["added"].append(path)
+        elif status == "D":
+            changes["deleted"].append(path)
+    return changes
+
+
+def _commit_upgrade(layer_path: Path, commit_msg: str, base: str) -> bool:
+    """
+    Stage and commit an upgrade on the current branch.
+
+    Returns False if staging or committing fails, or if the commit deletes a
+    recipe without adding one (the new recipe file was not staged).
+    """
+    # stage modifications/deletions to tracked files
+    _, _, ret = run(f"git -C {layer_path} add -u")
+    if ret != 0:
+        return False
+
+    # stage new files only in known layer directories
+    pathspecs = _layer_pathspecs(layer_path)
+    if pathspecs:
+        _, _, ret = run(f"git -C {layer_path} add -- {' '.join(pathspecs)}")
+        if ret != 0:
+            return False
+
+    _, _, ret = run(f'git -C {layer_path} commit -m "{commit_msg}"')
+    if ret != 0:
+        return False
+
+    changes = _recipe_changes(layer_path, base)
+    if changes["deleted"] and not changes["added"]:
+        logger.error(
+            f"commit deletes {changes['deleted']} but adds no recipe: "
+            "the new recipe file was not staged"
+        )
+        return False
+
+    return True
+
 
 @click.command()
 @click.option("--root", type=click.Path(exists=True))
@@ -166,14 +245,16 @@ def update(layer_path: Path, target_branch: str) -> None:
         # that may appear in the working tree (e.g. CI tool repos). Using
         # pathspecs for known layer directories prevents accidental gitlink
         # staging (see meta-aws#16495).
-        run(
-            f"git -C {layer_path} add -u"
-        )  # stage modifications/deletions to tracked files
-        run(
-            f"git -C {layer_path} add"
-            f" -- recipes-* classes conf dynamic-layers images .github"
-        )  # stage new files only in known layer directories
-        run(f'git -C {layer_path} commit -m "{commit_msg}"')
+        if not _commit_upgrade(layer_path, commit_msg, target_branch):
+            logger.warning(
+                f"committing {upgrade.get('recipe')} failed, dropping branch "
+                f"{new_branch}"
+            )
+            run(f"git -C {layer_path} reset --hard")
+            run(f"git -C {layer_path} checkout {target_branch}")
+            run(f"git -C {layer_path} branch -D {new_branch}")
+            result["fail"].append(upgrade)
+            continue
 
         with open(BRANCH_FILE, "a") as f:
             f.write(new_branch + "\n")
