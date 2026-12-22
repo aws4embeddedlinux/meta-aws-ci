@@ -24,14 +24,14 @@ repos:
     hooks:
     - id: isort
   - repo: https://github.com/PyCQA/flake8
-    rev: '6.0.0'
+    rev: '7.3.0'
     hooks:
     - id: flake8
       args: [--config=auto-upgrader/setup.cfg]
       files: ^auto-upgrader/
-      additional_dependencies: [flake8-bugbear==22.9.11]
+      additional_dependencies: [flake8-bugbear==24.12.12]
     - id: flake8
       name: flake8-scripts
       args: [--config=.flake8]
       files: ^scripts/
-      additional_dependencies: [flake8-bugbear==22.9.11]
+      additional_dependencies: [flake8-bugbear==24.12.12]
