@@ -258,6 +258,73 @@ class TestBackport:
         assert "already at version" in result.message.lower()
 
 
+@pytest.fixture
+def git_layer_git_recipe(tmp_path):
+    """Create a minimal git repo with a git-tracking (_git.bb) recipe."""
+    layer = tmp_path / "meta-aws"
+    recipes_dir = layer / "recipes-iot" / "aws-iot-securetunneling-localproxy"
+    recipes_dir.mkdir(parents=True)
+    (recipes_dir / "aws-iot-securetunneling-localproxy_git.bb").write_text(
+        'SUMMARY = "localproxy"\n'
+        'SRC_URI = "git://github.com/aws-samples/aws-iot-securetunneling-localproxy.git;'
+        'protocol=https;branch=main"\n'
+        'SRCREV = "oldoldoldoldoldoldoldoldoldoldoldoldold0"\n'
+    )
+    for args in (
+        ["init"],
+        ["config", "user.email", "test@test.com"],
+        ["config", "user.name", "Test"],
+        ["add", "--all"],
+        ["commit", "-m", "initial"],
+        ["branch", "-M", "wrynose-next"],
+    ):
+        subprocess.run(["git", *args], cwd=layer, capture_output=True, check=True)
+    return layer
+
+
+class TestBackportGitRecipe:
+    def test_keeps_git_file_name(self, git_layer_git_recipe):
+        recipe = "aws-iot-securetunneling-localproxy"
+        result = backport(
+            git_layer_git_recipe,
+            BackportInput(
+                recipe=recipe,
+                version="new",
+                target_branch="wrynose-next",
+                srcrev="aabbccddaabbccddaabbccddaabbccddaabbccdd",
+            ),
+        )
+        assert result.success, result.message
+        recipes_dir = git_layer_git_recipe / "recipes-iot" / recipe
+        assert (recipes_dir / f"{recipe}_git.bb").exists()
+        assert not (recipes_dir / f"{recipe}_new.bb").exists()
+        assert (
+            "aabbccddaabbccddaabbccddaabbccddaabbccdd"
+            in (recipes_dir / f"{recipe}_git.bb").read_text()
+        )
+        files = subprocess.run(
+            ["git", "show", "--name-status", "--format=", "HEAD"],
+            cwd=git_layer_git_recipe,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        assert files == ["M", f"recipes-iot/{recipe}/{recipe}_git.bb"]
+
+    def test_skips_when_srcrev_unchanged(self, git_layer_git_recipe):
+        result = backport(
+            git_layer_git_recipe,
+            BackportInput(
+                recipe="aws-iot-securetunneling-localproxy",
+                version="new",
+                target_branch="wrynose-next",
+                srcrev="oldoldoldoldoldoldoldoldoldoldoldoldold0",
+            ),
+        )
+        assert not result.success
+        assert "Skipping" in result.message
+
+
 class TestParseUpgradeCommit:
     def test_parses_srcrev_commit(self, git_layer):
         # Create a commit that looks like an upgrade

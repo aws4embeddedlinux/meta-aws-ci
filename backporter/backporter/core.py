@@ -249,20 +249,26 @@ def backport(layer_path: Path, input: BackportInput) -> BackportResult:
             message=f"Failed to create branch '{branch_name}': {e.stderr.strip()}",
         )
 
-    # Compute new file path
-    new_filename = f"{recipe}_{new_version}.bb"
-    new_path = recipe_path.parent / new_filename
+    # Compute new file path. Git-tracking recipes (<recipe>_git.bb) keep their
+    # file name: their upgrades are "git -> new" and only change SRCREV.
+    is_git_recipe = old_version == "git"
+    if is_git_recipe:
+        new_path = recipe_path
+    else:
+        new_filename = f"{recipe}_{new_version}.bb"
+        new_path = recipe_path.parent / new_filename
 
     # git mv
     try:
-        run_git(
-            [
-                "mv",
-                str(recipe_path.relative_to(layer_path)),
-                str(new_path.relative_to(layer_path)),
-            ],
-            cwd=layer_path,
-        )
+        if not is_git_recipe:
+            run_git(
+                [
+                    "mv",
+                    str(recipe_path.relative_to(layer_path)),
+                    str(new_path.relative_to(layer_path)),
+                ],
+                cwd=layer_path,
+            )
     except subprocess.CalledProcessError as e:
         return BackportResult(
             recipe=recipe,
@@ -275,6 +281,7 @@ def backport(layer_path: Path, input: BackportInput) -> BackportResult:
 
     # Read the file content and update hashes
     content = new_path.read_text()
+    old_content = content
 
     if input.srcrev:
         content = update_srcrev(content, input.srcrev)
@@ -288,6 +295,18 @@ def backport(layer_path: Path, input: BackportInput) -> BackportResult:
             old_version=old_version,
             new_version=new_version,
             message="No SRCREV or sha256sums provided. Cannot update hashes.",
+        )
+
+    if is_git_recipe and content == old_content:
+        run_git(["checkout", target_branch], cwd=layer_path)
+        run_git(["branch", "-D", branch_name], cwd=layer_path)
+        return BackportResult(
+            recipe=recipe,
+            target_branch=target_branch,
+            success=False,
+            old_version=old_version,
+            new_version=new_version,
+            message=f"Recipe already at SRCREV {input.srcrev}. Skipping.",
         )
 
     # Write updated content
